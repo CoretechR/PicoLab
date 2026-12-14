@@ -1,0 +1,221 @@
+name: Build PicoLab Firmware
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "firmware/**"
+      - ".github/workflows/build-firmware.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional firmware version override (e.g. 1.0.1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  PICO_SDK_VERSION: "2.3.1"
+
+jobs:
+  frontend-check:
+    name: Check Web UI Assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check firmware/html/app.js
+          node --check firmware/html/winbox.js
+
+      - name: Verify embedded web assets and fsdata generator
+        run: |
+          for asset in index.html style.css app.js ok.json winbox.js winbox.min.css wallpaper.svg pinout_pico2.webp pinout_picolab.webp; do
+            if [ ! -s "firmware/html/${asset}" ]; then
+              echo "::error::Missing or empty web asset: firmware/html/${asset}"
+              exit 1
+            fi
+          done
+          python3 firmware/tools/make_fsdata.py \
+            --output /tmp/pico_fsdata_test.inc \
+            firmware/html/index.html \
+            firmware/html/style.css \
+            firmware/html/app.js \
+            firmware/html/ok.json \
+            firmware/html/winbox.js \
+            firmware/html/winbox.min.css \
+            firmware/html/wallpaper.svg \
+            firmware/html/pinout_pico2.webp \
+            firmware/html/pinout_picolab.webp
+          test -s /tmp/pico_fsdata_test.inc
+
+  build-firmware:
+    name: Build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Pico_RP2040
+            pico_board: pico
+            hw_target: HW_PICO
+            artifact_name: pico_lab_Pico_RP2040
+          - name: Pico_RP2350
+            pico_board: pico2
+            hw_target: HW_PICO
+            artifact_name: pico_lab_Pico_RP2350
+          - name: PicoLab_Rev2
+            pico_board: pico2
+            hw_target: HW_PICOLAB_REV2
+            artifact_name: pico_lab_custom_board
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install ARM toolchain and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            python3 \
+            pkg-config \
+            libusb-1.0-0-dev \
+            gcc-arm-none-eabi \
+            libnewlib-arm-none-eabi \
+            libstdc++-arm-none-eabi-newlib
+          arm-none-eabi-gcc --version
+          cmake --version
+
+      - name: Cache Raspberry Pi Pico SDK ${{ env.PICO_SDK_VERSION }}
+        id: cache-pico-sdk
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/pico-sdk
+          key: pico-sdk-${{ env.PICO_SDK_VERSION }}-v1
+
+      - name: Clone Raspberry Pi Pico SDK ${{ env.PICO_SDK_VERSION }}
+        if: steps.cache-pico-sdk.outputs.cache-hit != 'true'
+        run: |
+          git clone --branch "${PICO_SDK_VERSION}" --depth 1 \
+            https://github.com/raspberrypi/pico-sdk.git "${{ runner.temp }}/pico-sdk"
+          git -C "${{ runner.temp }}/pico-sdk" submodule update --init --depth 1
+
+      - name: Determine firmware version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [ -n "${INPUT_VERSION}" ]; then
+            FW_VER="${INPUT_VERSION}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            FW_VER="${GITHUB_REF#refs/tags/v}"
+          else
+            FW_VER="1.0.0-${SHORT_SHA}"
+          fi
+          echo "value=${FW_VER}" >> "$GITHUB_OUTPUT"
+          echo "Building PicoLab v${FW_VER} for ${{ matrix.name }}"
+
+      - name: Configure CMake
+        run: |
+          cmake -S firmware -B build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPICO_SDK_PATH="${{ runner.temp }}/pico-sdk" \
+            -DPICO_BOARD="${{ matrix.pico_board }}" \
+            -DPICOLAB_HW_TARGET="${{ matrix.hw_target }}" \
+            -DPICOLAB_VERSION="${{ steps.version.outputs.value }}"
+
+      - name: Build firmware
+        run: cmake --build build --parallel
+
+      - name: Package outputs and report binary size
+        run: |
+          mkdir -p dist
+          cp build/pico_lab.uf2 "dist/${{ matrix.artifact_name }}.uf2"
+          cp build/pico_lab.elf "dist/${{ matrix.artifact_name }}.elf"
+          (cd dist && sha256sum "${{ matrix.artifact_name }}.uf2" > "${{ matrix.artifact_name }}.uf2.sha256")
+
+          UF2_SIZE=$(stat -c%s "dist/${{ matrix.artifact_name }}.uf2")
+          SIZE_OUT=$(arm-none-eabi-size build/pico_lab.elf)
+          echo "$SIZE_OUT"
+
+          {
+            echo "### ${{ matrix.name }} (\`${{ matrix.artifact_name }}.uf2\`)"
+            echo "- **Board**: \`${{ matrix.pico_board }}\` | **Target**: \`${{ matrix.hw_target }}\` | **Version**: \`${{ steps.version.outputs.value }}\`"
+            echo "- **UF2 Size**: ${UF2_SIZE} bytes"
+            echo '```text'
+            echo "$SIZE_OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            dist/${{ matrix.artifact_name }}.uf2
+            dist/${{ matrix.artifact_name }}.uf2.sha256
+            dist/${{ matrix.artifact_name }}.elf
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - frontend-check
+      - build-firmware
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Download compiled UF2 artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Prepare release files and checksums
+        run: |
+          mkdir -p release-files
+          cp release-artifacts/*.uf2 release-files/
+          (cd release-files && sha256sum *.uf2 > SHA256SUMS.txt)
+          ls -lh release-files/
+          cat release-files/SHA256SUMS.txt
+
+      - name: Publish Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --clobber
+          else
+            gh release create "$TAG" release-files/* \
+              --title "PicoLab ${TAG}" \
+              --generate-notes
+          fi
