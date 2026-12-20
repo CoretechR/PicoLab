@@ -1,0 +1,33 @@
+# Firmware build outputs
+build/
+firmware/build/
+dist/
+*.uf2
+*.elf
+*.bin
+*.hex
+*.map
+*.dis
+
+# Python
+__pycache__/
+*.py[cod]
+
+# KiCad temporary, lock, cache, and backup files
+*-backups/
+*.bak
+*.kicad_pcb-bak
+*.kicad_sch-bak
+*.kicad_pro-bak
+*.lck
+~*.lck
+fp-info-cache
+*.kicad_prl
+_autosave-*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
