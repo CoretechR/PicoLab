@@ -1096,12 +1096,6 @@ body.is-dragging .card * { pointer-events: none; }
     color: #ffffff !important;
 }
 
-.export-btn:hover {
-    background-color: rgba(255, 255, 255, 0.1) !important;
-    border-color: #4a4a4a !important;
-    color: #ffffff !important;
-}
-
 /* 10) Oscilloscope app */
 .scope-layout { 
     display: flex; 
@@ -1543,133 +1537,49 @@ body.is-dragging .card * { pointer-events: none; }
     background-color: rgba(52, 199, 89, 0.2) !important;
 }
 
-/* 13) Live measurement bars (Oscilloscope & Logic Analyzer) */
-.measure-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px 12px;
-    padding: 6px 2px;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    flex-shrink: 0;
-}
-
-.measure-ch-select {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-}
-
-.measure-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background-color: var(--color-a0);
-    flex-shrink: 0;
-}
-
-.measure-ch-select .compact-select {
-    width: 66px;
-    height: 24px;
-    padding: 0 22px 0 8px;
-    border-radius: 4px;
-    font-size: 11px;
-    background-position: right 6px center;
-}
-
-.measure-values {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px 12px;
-    flex: 1 1 auto;
-    min-width: 0;
-}
-
-.measure-item {
-    display: inline-flex;
+/* 13) Hover measurements (Oscilloscope & Logic Analyzer) */
+.measure-overlay {
+    position: absolute;
+    z-index: 2;
+    display: grid;
+    grid-template-columns: auto auto;
     align-items: baseline;
-    gap: 4px;
-    white-space: nowrap;
-}
-
-.measure-bar .m-lbl {
-    color: #a0a0ab;
-    font-size: 10px;
-    font-weight: 500;
-    text-transform: uppercase;
-}
-
-.measure-bar .m-val {
-    color: #d1d1d6;
-    font-family: "SFMono-Regular", Consolas, monospace;
+    gap: 3px 8px;
+    padding: 8px 10px;
+    background: rgba(34, 34, 38, 0.92);
+    border: 1px solid #555;
+    border-radius: 6px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
     font-size: 11px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-}
-
-.measure-bar .m-freq,
-.measure-bar .lm-freq {
-    color: #ffffff;
-}
-
-.measure-cursors-readout {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-}
-
-.measure-cursors-readout.hidden {
-    display: none;
-}
-
-.m-cur-sep {
-    width: 1px;
-    height: 14px;
-    background-color: #4a4a4a;
-}
-
-.measure-cursors-readout .m-val {
-    color: #ffffff;
-}
-
-.measure-cursors-readout .m-lbl {
-    text-transform: none;
-}
-
-.measure-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    margin-left: auto;
-    flex-shrink: 0;
-}
-
-.action-btn.outline.measure-action-btn {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 4px;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    color: #a0a0ab;
-}
-
-.action-btn.outline.measure-action-btn:hover {
-    color: #ffffff;
-}
-
-.action-btn.outline.measure-action-btn:disabled {
-    opacity: 0.4;
-    cursor: default;
+    white-space: nowrap;
     pointer-events: none;
 }
 
-.scope-cursors-btn.active {
-    color: #ffffff !important;
-    border-color: var(--term-accent-color) !important;
-    background-color: rgba(13, 132, 250, 0.16) !important;
+.measure-overlay.two-col {
+    grid-template-columns: auto minmax(64px, auto) auto minmax(64px, auto);
+}
+
+.measure-overlay.hidden {
+    display: none;
+}
+
+.mo-title {
+    grid-column: 1 / -1;
+    font-weight: 700;
+}
+
+.mo-lbl {
+    color: #a0a0ab;
+}
+
+.mo-val {
+    color: #ffffff;
+    font-variant-numeric: tabular-nums;
+}
+
+.action-btn.outline.export-icon-btn {
+    flex-shrink: 0;
+    color: #a0a0ab;
 }
 
 .logic-controls .trig-edge:disabled {

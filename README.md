@@ -62,6 +62,9 @@ My main goal for this project was to be an easy-to-use toolkit for simple debugg
 * [ ] JTAG support
 * [ ] a servo tester app
 
+## Web UI Development
+The interface can be worked on without hardware: open `firmware/html/index.html` directly, or serve that folder on `localhost` (e.g. `python -m http.server -d firmware/html`). In this case `demo.js` provides dummy captures when you press **Run** in the Oscilloscope or Logic Analyzer. It is not included in the firmware.
+
 ## Getting Started
 
 ### Flashing the firmware

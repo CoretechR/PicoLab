@@ -49,7 +49,7 @@ const APP_WINDOW_LAYOUTS = Object.freeze({
     about: { width: '600px', height: '670px', minwidth: 600, minheight: 670, class: ['no-full', 'no-resize', 'no-max'] },
     logger: { width: '800px', height: '600px', minwidth: 600, minheight: 560, class: ['no-full'] },
     settings: { width: '400px', height: '370px', minwidth: 640, minheight: 360, class: ['no-full', 'no-resize'] },
-    scope: { width: '820px', height: '580px', minwidth: 768, minheight: 500, class: ['no-full'] },
+    scope: { width: '820px', height: '550px', minwidth: 820, minheight: 500, class: ['no-full'] },
     logic: { width: '800px', height: '530px', minwidth: 760, minheight: 450, class: ['no-full'] },
     power: { width: '760px', height: '540px', minwidth: 680, minheight: 460, class: ['no-full'] },
     i2c: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
@@ -144,9 +144,12 @@ function dismissLoadingScreen() {
     }
 }
 
-// Auto-dismiss loading screen for local dev environments
-if (window.location.protocol === 'file:' || window.location.hostname === 'localhost') {
+// Local dev environment: auto-dismiss the loading screen and load dummy capture data
+if (window.location.protocol === 'file:' || ['localhost', '127.0.0.1'].includes(window.location.hostname)) {
     setTimeout(dismissLoadingScreen, LOCAL_DEV_DISMISS_MS);
+    const demoScript = document.createElement('script');
+    demoScript.src = 'demo.js';
+    document.head.appendChild(demoScript);
 }
 
 function updateConnectionStatus(isConnected) {
@@ -1674,8 +1677,48 @@ function formatPeriodSec(sec) {
     return `${(sec * 1e9).toFixed(1)} ns`;
 }
 
+// Readout box floating inside a graph. It docks to one side and swaps when the mouse gets close.
+function createMeasureOverlay(wrapper, extraClass) {
+    const box = document.createElement('div');
+    box.className = `measure-overlay hidden ${extraClass || ''}`;
+    wrapper.appendChild(box);
+    let onLeft = false;
+
+    const addText = (parent, className, text) => {
+        const el = document.createElement('span');
+        el.className = className;
+        el.textContent = text;
+        parent.appendChild(el);
+    };
+
+    return {
+        hide() {
+            box.classList.add('hidden');
+        },
+        show({ title, color, rows, mouseX, centerY, minLeft, maxRight }) {
+            box.textContent = '';
+            addText(box, 'mo-title', title);
+            box.lastChild.style.color = color;
+            rows.forEach(([label, value]) => {
+                addText(box, 'mo-lbl', label);
+                addText(box, 'mo-val', value);
+            });
+            box.classList.remove('hidden');
+
+            const width = box.offsetWidth;
+            const height = box.offsetHeight;
+            if (mouseX !== null) {
+                if (!onLeft && mouseX > maxRight - width - 40) onLeft = true;
+                else if (onLeft && mouseX < minLeft + width + 40) onLeft = false;
+            }
+            box.style.left = `${onLeft ? minLeft + 8 : maxRight - width - 8}px`;
+            box.style.top = `${Math.max(4, Math.min(centerY - height / 2, wrapper.clientHeight - height - 4))}px`;
+        }
+    };
+}
+
 // Oscilloscope app - triggered capture with configurable timebase
-// Real-time waveform display with trigger level, live measurements, and cursors
+// Real-time waveform display with trigger level, hover measurements, and Shift-drag cursors
 function initScope(containerDOM) {
     // Standard oscilloscope channel color mapping
     const scopeColors = { A1: '#ffcc00', A2: '#34c759', A3: '#007aff', A4: '#ff3b30' };
@@ -1686,24 +1729,8 @@ function initScope(containerDOM) {
     const chToggles = containerDOM.querySelectorAll('.ch-toggle');
     const modeBtns = containerDOM.querySelectorAll('.mode-selector .sub-btn');
     const trigEdgeBtn = containerDOM.querySelector('.trig-edge');
-    const btnCursors = containerDOM.querySelector('.scope-cursors-btn');
     const btnExportCsv = containerDOM.querySelector('.scope-export-csv');
-    const measureChSelect = containerDOM.querySelector('.scope-measure-ch');
-    const measureDot = containerDOM.querySelector('.scope-measure-bar .measure-dot');
-    const measureEls = {
-        freq: containerDOM.querySelector('.scope-measure-bar .m-freq'),
-        period: containerDOM.querySelector('.scope-measure-bar .m-period'),
-        duty: containerDOM.querySelector('.scope-measure-bar .m-duty'),
-        vpp: containerDOM.querySelector('.scope-measure-bar .m-vpp'),
-        vmin: containerDOM.querySelector('.scope-measure-bar .m-vmin'),
-        vmax: containerDOM.querySelector('.scope-measure-bar .m-vmax'),
-        vavg: containerDOM.querySelector('.scope-measure-bar .m-vavg'),
-        vrms: containerDOM.querySelector('.scope-measure-bar .m-vrms'),
-        cursorsWrap: containerDOM.querySelector('.scope-measure-bar .measure-cursors-readout'),
-        dt: containerDOM.querySelector('.scope-measure-bar .m-dt'),
-        invdt: containerDOM.querySelector('.scope-measure-bar .m-invdt'),
-        dv: containerDOM.querySelector('.scope-measure-bar .m-dv')
-    };
+    const overlay = createMeasureOverlay(canvas.parentElement, 'two-col');
 
     let isRunning = false;
     let trigEdgeRising = true;
@@ -1715,41 +1742,70 @@ function initScope(containerDOM) {
     let lastFrameSamples = {};
     let lastFrameActive = [];
 
-    // Interactive vertical time/voltage cursors
-    let cursorsEnabled = false;
-    let cursorTimesMs = [-visualTimebaseMs * 2, visualTimebaseMs * 2];
-    let draggingCursor = -1;
+    // Start/end times of a Shift-drag measurement; only set while the mouse is held
+    let measure = null;
 
-    function getMeasuredChannelIndex() {
-        const sel = measureChSelect ? measureChSelect.value : 'trig';
-        if (sel === 'trig') {
-            return parseInt(containerDOM.querySelector('.trig-src').value.replace('A', ''), 10) - 1;
-        }
-        return parseInt(sel, 10) || 0;
+    // Channel under the mouse; locked while a Shift-drag measurement is active
+    let hoveredChannel = null;
+    let pointerX = null;
+    let statsCache = {};
+
+    function getChannelCard(chIdx) {
+        return containerDOM.querySelector(`.scope-ch-card[data-ch="A${chIdx + 1}"]`);
     }
 
-    function updateScopeMeasurements() {
-        const chIdx = getMeasuredChannelIndex();
-        const chName = `A${chIdx + 1}`;
-        if (measureDot) measureDot.style.backgroundColor = scopeColors[chName] || '#ffcc00';
-        if (btnExportCsv) btnExportCsv.disabled = lastFrameActive.length === 0;
+    function isChannelVisible(chIdx) {
+        return lastFrameActive.includes(chIdx) && !getChannelCard(chIdx).classList.contains('disabled');
+    }
 
-        const samples = lastFrameSamples[chIdx];
-        if (!samples || samples.length < 2) {
-            if (measureEls.freq) {
-                measureEls.freq.textContent = '--';
-                measureEls.period.textContent = '--';
-                measureEls.duty.textContent = '--';
-                measureEls.vpp.textContent = '--';
-                measureEls.vmin.textContent = '--';
-                measureEls.vmax.textContent = '--';
-                measureEls.vavg.textContent = '--';
-                measureEls.vrms.textContent = '--';
+    function getMeasuredChannelIndex() {
+        if (hoveredChannel !== null && isChannelVisible(hoveredChannel)) return hoveredChannel;
+        const trigCh = parseInt(containerDOM.querySelector('.trig-src').value.replace('A', ''), 10) - 1;
+        if (isChannelVisible(trigCh)) return trigCh;
+        return lastFrameActive.find(isChannelVisible) ?? trigCh;
+    }
+
+    function voltageToY(chIdx, volts, margin, graphH) {
+        const card = getChannelCard(chIdx);
+        const scale = parseFloat(card.querySelector('.ch-scale').value);
+        const offset = parseFloat(card.querySelector('.ch-offset').value);
+        return (margin.top + graphH) - ((volts + offset) / (scale * 8)) * graphH;
+    }
+
+    // Picks the trace closest to the mouse, including the vertical span of steep edges
+    function findChannelNearPointer(pos, margin, graphW, graphH) {
+        const msPerPixel = (visualTimebaseMs * 10) / graphW;
+        const timeMs = xOffsetMs + (pos.x - margin.left) * msPerPixel;
+        let best = null;
+        let bestScore = Infinity;
+
+        lastFrameActive.filter(isChannelVisible).forEach(ch => {
+            const samples = lastFrameSamples[ch];
+            const totalHardwareMs = frameTimebaseMs * 10;
+            const toIndex = ms => Math.round((ms + totalHardwareMs / 2) / (totalHardwareMs / samples.length));
+            const first = Math.max(0, toIndex(timeMs - 3 * msPerPixel));
+            const last = Math.min(samples.length - 1, toIndex(timeMs + 3 * msPerPixel));
+            if (first > last) return;
+
+            let min = Infinity;
+            let max = -Infinity;
+            for (let i = first; i <= last; i++) {
+                if (samples[i] < min) min = samples[i];
+                if (samples[i] > max) max = samples[i];
             }
-            updateCursorReadout();
-            return;
-        }
+            const toY = raw => voltageToY(ch, (raw / ADC_MAX) * ADC_REF_V, margin, graphH);
+            const center = Math.max(first, Math.min(last, toIndex(timeMs)));
+            const score = Math.max(0, toY(max) - pos.y, pos.y - toY(min))
+                + 0.001 * Math.abs(toY(samples[center]) - pos.y);
+            if (score < bestScore) {
+                bestScore = score;
+                best = ch;
+            }
+        });
+        return best;
+    }
 
+    function computeScopeStats(samples) {
         const n = samples.length;
         const scaleV = ADC_REF_V / ADC_MAX;
         let minRaw = 65535;
@@ -1837,17 +1893,7 @@ function initScope(containerDOM) {
             }
         }
 
-        if (measureEls.freq) {
-            measureEls.freq.textContent = formatFrequencyHz(freqHz);
-            measureEls.period.textContent = formatPeriodSec(periodSec);
-            measureEls.duty.textContent = Number.isFinite(dutyPct) ? `${dutyPct.toFixed(1)}%` : '--';
-            measureEls.vpp.textContent = `${vpp.toFixed(2)} V`;
-            measureEls.vmin.textContent = `${vmin.toFixed(2)} V`;
-            measureEls.vmax.textContent = `${vmax.toFixed(2)} V`;
-            measureEls.vavg.textContent = `${vavg.toFixed(2)} V`;
-            measureEls.vrms.textContent = `${vrms.toFixed(2)} V`;
-        }
-        updateCursorReadout();
+        return { freqHz, periodSec, dutyPct, vpp, vmin, vmax, vavg, vrms };
     }
 
     function sampleVoltageAtTimeMs(chIdx, timeMs) {
@@ -1861,42 +1907,82 @@ function initScope(containerDOM) {
         return (samples[idx] / ADC_MAX) * ADC_REF_V;
     }
 
-    function updateCursorReadout() {
-        if (!measureEls.cursorsWrap) return;
-        measureEls.cursorsWrap.classList.toggle('hidden', !cursorsEnabled);
-        if (!cursorsEnabled) return;
+    // Tracking dot on the hovered trace plus the docked statistics box
+    function drawMeasurements(margin, graphW, graphH, inGraph) {
+        const ch = getMeasuredChannelIndex();
+        if ((!inGraph && !measure) || !isChannelVisible(ch)) {
+            overlay.hide();
+            return;
+        }
 
-        const dtSec = Math.abs(cursorTimesMs[1] - cursorTimesMs[0]) / 1000;
-        measureEls.dt.textContent = formatPeriodSec(dtSec);
-        measureEls.invdt.textContent = dtSec > 0 ? formatFrequencyHz(1 / dtSec) : '--';
+        const color = scopeColors[`A${ch + 1}`];
+        const rows = [];
+        const volts = v => Number.isFinite(v) ? `${v.toFixed(2)} V` : '--';
 
-        const chIdx = getMeasuredChannelIndex();
-        const v1 = sampleVoltageAtTimeMs(chIdx, cursorTimesMs[0]);
-        const v2 = sampleVoltageAtTimeMs(chIdx, cursorTimesMs[1]);
-        measureEls.dv.textContent = (Number.isFinite(v1) && Number.isFinite(v2))
-            ? `${(v2 - v1).toFixed(2)} V`
-            : '--';
-    }
+        if (inGraph) {
+            const timeMs = xOffsetMs + ((hoverPos.x - margin.left) / graphW) * visualTimebaseMs * 10;
+            const v = sampleVoltageAtTimeMs(ch, timeMs);
 
-    updateScopeMeasurements();
+            ctx.save();
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(hoverPos.x, margin.top);
+            ctx.lineTo(hoverPos.x, margin.top + graphH);
+            ctx.stroke();
 
-    if (measureChSelect) {
-        measureChSelect.addEventListener('change', () => {
-            updateScopeMeasurements();
-            requestRedraw();
-        });
-    }
+            const y = voltageToY(ch, v, margin, graphH);
+            if (Number.isFinite(v) && y >= margin.top && y <= margin.top + graphH) {
+                ctx.beginPath();
+                ctx.arc(hoverPos.x, y, 4, 0, Math.PI * 2);
+                ctx.fillStyle = color;
+                ctx.fill();
+                ctx.strokeStyle = '#ffffff';
+                ctx.stroke();
 
-    if (btnCursors) {
-        btnCursors.addEventListener('click', () => {
-            cursorsEnabled = !cursorsEnabled;
-            btnCursors.classList.toggle('active', cursorsEnabled);
-            if (cursorsEnabled) {
-                const visMs = visualTimebaseMs * 10;
-                cursorTimesMs = [xOffsetMs + visMs * 0.25, xOffsetMs + visMs * 0.75];
+                const label = volts(v);
+                ctx.font = 'bold 11px sans-serif';
+                const labelW = ctx.measureText(label).width + 10;
+                const labelX = hoverPos.x + 10 + labelW > margin.left + graphW ? hoverPos.x - 10 - labelW : hoverPos.x + 10;
+                const labelY = y - 26 < margin.top ? y + 8 : y - 26;
+                ctx.fillStyle = 'rgba(34, 34, 38, 0.92)';
+                ctx.fillRect(labelX, labelY, labelW, 18);
+                ctx.fillStyle = '#ffffff';
+                ctx.textAlign = 'left';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(label, labelX + 5, labelY + 9);
             }
-            updateCursorReadout();
-            requestRedraw();
+            ctx.restore();
+
+            const timeSec = Math.abs(timeMs) / 1000;
+            rows.push(['T', timeSec > 0 ? `${timeMs < 0 ? '-' : '+'}${formatPeriodSec(timeSec)}` : '0'], ['V', volts(v)]);
+        }
+
+        const stats = statsCache[ch] ??= computeScopeStats(lastFrameSamples[ch]);
+        rows.push(
+            ['Freq', formatFrequencyHz(stats.freqHz)], ['Period', formatPeriodSec(stats.periodSec)],
+            ['Duty', Number.isFinite(stats.dutyPct) ? `${stats.dutyPct.toFixed(1)} %` : '--'], ['Vpp', volts(stats.vpp)],
+            ['Min', volts(stats.vmin)], ['Max', volts(stats.vmax)],
+            ['Avg', volts(stats.vavg)], ['RMS', volts(stats.vrms)]
+        );
+
+        if (measure) {
+            const dtSec = Math.abs(measure.endMs - measure.startMs) / 1000;
+            const dv = sampleVoltageAtTimeMs(ch, measure.endMs) - sampleVoltageAtTimeMs(ch, measure.startMs);
+            rows.push(
+                ['Δt', formatPeriodSec(dtSec)], ['1/Δt', dtSec > 0 ? formatFrequencyHz(1 / dtSec) : '--'],
+                ['ΔV', volts(dv)]
+            );
+        }
+
+        overlay.show({
+            title: `A${ch + 1}`,
+            color,
+            rows,
+            mouseX: pointerX,
+            centerY: margin.top,
+            minLeft: margin.left,
+            maxRight: margin.left + graphW
         });
     }
 
@@ -2054,8 +2140,8 @@ function initScope(containerDOM) {
 
             lastFrameSamples = chSamples;
             lastFrameActive = activeChannels;
+            statsCache = {};
 
-            updateScopeMeasurements();
             forceRedraw();
 
             // Automatically stop if single-shot mode fired
@@ -2071,26 +2157,20 @@ function initScope(containerDOM) {
     let lastMouseX = 0;
     let hoverPos = null;
 
-    canvas.addEventListener('mousedown', (e) => {
-        const rect = canvas.getBoundingClientRect();
-        const clientX = e.clientX - rect.left;
+    function timeAtCanvasX(x) {
+        const graphW = canvas.width - 70;
+        const clampedX = Math.max(50, Math.min(50 + graphW, x));
+        return xOffsetMs + ((clampedX - 50) / graphW) * visualTimebaseMs * 10;
+    }
 
-        if (cursorsEnabled) {
-            const marginLeft = 50;
-            const graphW = canvas.width - 70;
-            const totalVisibleMs = visualTimebaseMs * 10;
-            if (graphW > 0 && totalVisibleMs > 0) {
-                const c0x = marginLeft + ((cursorTimesMs[0] - xOffsetMs) / totalVisibleMs) * graphW;
-                const c1x = marginLeft + ((cursorTimesMs[1] - xOffsetMs) / totalVisibleMs) * graphW;
-                const d0 = Math.abs(clientX - c0x);
-                const d1 = Math.abs(clientX - c1x);
-                if (d0 <= 10 || d1 <= 10) {
-                    draggingCursor = (d0 <= d1) ? 0 : 1;
-                    canvas.style.cursor = 'ew-resize';
-                    hoverPos = null;
-                    return;
-                }
-            }
+    canvas.addEventListener('mousedown', (e) => {
+        if (e.shiftKey && e.button === 0) {
+            e.preventDefault();
+            const rect = canvas.getBoundingClientRect();
+            const startMs = timeAtCanvasX(e.clientX - rect.left);
+            measure = { startMs, endMs: startMs };
+            requestRedraw();
+            return;
         }
 
         isDragging = true;
@@ -2099,9 +2179,9 @@ function initScope(containerDOM) {
     });
 
     window.addEventListener('mouseup', () => {
-        if (draggingCursor !== -1) {
-            draggingCursor = -1;
-            canvas.style.cursor = 'crosshair';
+        if (measure) {
+            measure = null;
+            requestRedraw();
         }
         if (isDragging) {
             isDragging = false;
@@ -2148,25 +2228,12 @@ function initScope(containerDOM) {
         requestRedraw();
     });
 
-    // Handle drag panning, cursor dragging, and hover tooltips
+    // Handle drag panning, Shift-drag measurement, and hover tooltips
     canvas.addEventListener('mousemove', (e) => {
         const rect = canvas.getBoundingClientRect();
         const clientX = e.clientX - rect.left;
 
-        if (draggingCursor !== -1) {
-            const marginLeft = 50;
-            const graphW = canvas.width - 70;
-            if (graphW > 0) {
-                const totalVisibleMs = visualTimebaseMs * 10;
-                const clampedX = Math.max(marginLeft, Math.min(marginLeft + graphW, clientX));
-                const tMs = xOffsetMs + ((clampedX - marginLeft) / graphW) * totalVisibleMs;
-                const maxOffsetMs = frameTimebaseMs * 5;
-                cursorTimesMs[draggingCursor] = Math.max(-maxOffsetMs, Math.min(maxOffsetMs, tMs));
-                updateCursorReadout();
-                requestRedraw();
-            }
-            return;
-        }
+        if (measure) measure.endMs = timeAtCanvasX(clientX);
 
         if (isDragging) {
             const dx = e.clientX - lastMouseX;
@@ -2188,25 +2255,16 @@ function initScope(containerDOM) {
             hoverPos = null; // Hide hover while dragging
             requestRedraw();
         } else {
-            // Highlight resize cursor when hovering over C1/C2
-            if (cursorsEnabled) {
-                const marginLeft = 50;
-                const graphW = canvas.width - 70;
-                const totalVisibleMs = visualTimebaseMs * 10;
-                const c0x = marginLeft + ((cursorTimesMs[0] - xOffsetMs) / totalVisibleMs) * graphW;
-                const c1x = marginLeft + ((cursorTimesMs[1] - xOffsetMs) / totalVisibleMs) * graphW;
-                canvas.style.cursor = (Math.abs(clientX - c0x) <= 10 || Math.abs(clientX - c1x) <= 10)
-                    ? 'ew-resize'
-                    : 'crosshair';
-            }
             // Track hover when not dragging
-            hoverPos = { x: clientX };
+            hoverPos = { x: clientX, y: e.clientY - rect.top };
+            pointerX = clientX;
             requestRedraw();
         }
     });
 
     canvas.addEventListener('mouseleave', () => {
         hoverPos = null;
+        pointerX = null;
         requestRedraw();
     });
 
@@ -2236,6 +2294,12 @@ function initScope(containerDOM) {
 
         drawGraticule(margin, graphW, graphH, visualTimebaseMs);
 
+        // Resolve the hovered channel first so measurement dots and readouts agree
+        const inGraph = hoverPos
+            && hoverPos.x >= margin.left && hoverPos.x <= margin.left + graphW
+            && hoverPos.y >= margin.top && hoverPos.y <= margin.top + graphH;
+        if (inGraph && !measure) hoveredChannel = findChannelNearPointer(hoverPos, margin, graphW, graphH) ?? hoveredChannel;
+
         // Render active waveform traces and tooltip
         if (lastFrameActive.length > 0) {
             ctx.save();
@@ -2249,112 +2313,38 @@ function initScope(containerDOM) {
 
             ctx.restore();
 
-            // Draw interactive dual cursors C1/C2 if enabled
-            if (cursorsEnabled) {
-                const totalVisibleMs = visualTimebaseMs * 10;
-                const cursorStyles = [
-                    { color: '#0d84fa', label: 'C1' },
-                    { color: '#ff9500', label: 'C2' }
-                ];
-                const mChIdx = getMeasuredChannelIndex();
-                const mCard = containerDOM.querySelector(`.scope-ch-card[data-ch="A${mChIdx + 1}"]`);
-                const mScale = mCard ? parseFloat(mCard.querySelector('.ch-scale').value) : 1.0;
-                const mOffset = mCard ? parseFloat(mCard.querySelector('.ch-offset').value) : 0.0;
+            // Start/end lines and trace points of the Shift-drag measurement
+            const ch = getMeasuredChannelIndex();
+            if (measure && isChannelVisible(ch)) {
+                ctx.save();
+                ctx.lineWidth = 1;
+                [measure.startMs, measure.endMs].forEach(tMs => {
+                    const x = margin.left + ((tMs - xOffsetMs) / (visualTimebaseMs * 10)) * graphW;
+                    if (x < margin.left || x > margin.left + graphW) return;
 
-                cursorTimesMs.forEach((tMs, idx) => {
-                    const cx = margin.left + ((tMs - xOffsetMs) / totalVisibleMs) * graphW;
-                    if (cx < margin.left || cx > margin.left + graphW) return;
-
-                    ctx.save();
-                    ctx.strokeStyle = cursorStyles[idx].color;
-                    ctx.lineWidth = 1.5;
+                    ctx.strokeStyle = '#0d84fa';
                     ctx.setLineDash([4, 4]);
                     ctx.beginPath();
-                    ctx.moveTo(cx, margin.top);
-                    ctx.lineTo(cx, margin.top + graphH);
+                    ctx.moveTo(x, margin.top);
+                    ctx.lineTo(x, margin.top + graphH);
                     ctx.stroke();
                     ctx.setLineDash([]);
 
-                    // Top tag matching the trigger/tooltip palette
-                    ctx.fillStyle = 'rgba(34, 34, 38, 0.92)';
-                    ctx.strokeStyle = cursorStyles[idx].color;
-                    ctx.lineWidth = 1;
-                    ctx.fillRect(cx - 11, margin.top - 16, 22, 14);
-                    ctx.strokeRect(cx - 11, margin.top - 16, 22, 14);
-                    ctx.fillStyle = '#ffffff';
-                    ctx.font = 'bold 10px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    ctx.fillText(cursorStyles[idx].label, cx, margin.top - 9);
-
-                    // Sample intersection dot on measured channel
-                    const v = sampleVoltageAtTimeMs(mChIdx, tMs);
-                    if (Number.isFinite(v)) {
-                        const cy = (margin.top + graphH) - ((v + mOffset) / (mScale * 8)) * graphH;
-                        if (cy >= margin.top && cy <= margin.top + graphH) {
-                            ctx.beginPath();
-                            ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
-                            ctx.fillStyle = cursorStyles[idx].color;
-                            ctx.fill();
-                            ctx.strokeStyle = '#ffffff';
-                            ctx.lineWidth = 1;
-                            ctx.stroke();
-                        }
+                    const y = voltageToY(ch, sampleVoltageAtTimeMs(ch, tMs), margin, graphH);
+                    if (y >= margin.top && y <= margin.top + graphH) {
+                        ctx.beginPath();
+                        ctx.arc(x, y, 4, 0, Math.PI * 2);
+                        ctx.fillStyle = '#0d84fa';
+                        ctx.fill();
+                        ctx.strokeStyle = '#ffffff';
+                        ctx.stroke();
                     }
-                    ctx.restore();
                 });
-            }
-
-            // Show tooltip on hover - displays time and voltage at cursor
-            if (hoverPos && hoverPos.x > margin.left && hoverPos.x < canvas.width - margin.right) {
-                const totalVisibleMs = visualTimebaseMs * 10;
-                const msPerSample = totalHardwareMs / (lastFrameSamples[lastFrameActive[0]]?.length || 1);
-                
-                // Map mouse X to time
-                const mouseTimeMs = xOffsetMs + ((hoverPos.x - margin.left) / graphW) * totalVisibleMs;
-                const captureStartMs = -(totalHardwareMs / 2);
-                
-                // Find the nearest sample index in the buffer
-                let sampleIdx = Math.round((mouseTimeMs - captureStartMs) / msPerSample);
-                
-                if (sampleIdx >= 0 && sampleIdx < lastFrameSamples[lastFrameActive[0]].length) {
-                    // Draw vertical crosshair
-                    ctx.strokeStyle = 'rgba(255, 255, 255, 0.4)';
-                    ctx.beginPath(); 
-                    ctx.moveTo(hoverPos.x, margin.top); 
-                    ctx.lineTo(hoverPos.x, margin.top + graphH); 
-                    ctx.stroke();
-
-                    // Setup tooltip box
-                    const boxW = 85;
-                    const boxH = 20 + (lastFrameActive.length * 15);
-                    const boxX = (hoverPos.x + 15 + boxW > canvas.width - margin.right) ? hoverPos.x - boxW - 10 : hoverPos.x + 10;
-                    
-                    ctx.fillStyle = 'rgba(34, 34, 38, 0.9)';
-                    ctx.strokeStyle = '#555';
-                    ctx.fillRect(boxX, margin.top + 10, boxW, boxH);
-                    ctx.strokeRect(boxX, margin.top + 10, boxW, boxH);
-                    
-                    ctx.fillStyle = '#fff';
-                    ctx.font = "11px sans-serif";
-                    ctx.textAlign = "left";
-                    ctx.textBaseline = "top";
-                    
-                    // Format time cleanly
-                    const timeLabel = Math.abs(mouseTimeMs) < 1 ? `${(mouseTimeMs * 1000).toFixed(0)} µs` : `${mouseTimeMs.toFixed(2)} ms`;
-                    ctx.fillText(`T: ${timeLabel}`, boxX + 8, margin.top + 15);
-                    
-                    let yOffset = margin.top + 31;
-                    lastFrameActive.forEach(ch => {
-                        const raw = lastFrameSamples[ch][sampleIdx];
-                        const voltage = (raw / 4095) * ADC_REF_V;
-                        ctx.fillStyle = scopeColors[`A${ch + 1}`];
-                        ctx.fillText(`A${ch + 1}: ${voltage.toFixed(2)} V`, boxX + 8, yOffset);
-                        yOffset += 15;
-                    });
-                }
+                ctx.restore();
             }
         }
+
+        drawMeasurements(margin, graphW, graphH, inGraph);
     }
 
     // Bind real-time config updates to form controls
@@ -2368,13 +2358,9 @@ function initScope(containerDOM) {
                     xOffsetMs = -(visualTimebaseMs * 5);
                 }
             }
-            if (ctrl.classList.contains('trig-src')) {
-                updateScopeMeasurements();
-            }
             requestRedraw();
         }); 
         ctrl.addEventListener('change', () => {
-            if (ctrl.classList.contains('trig-src')) updateScopeMeasurements();
             sendScopeConfig(isRunning ? 1 : 0);
         });
     });
@@ -2863,103 +2849,129 @@ function initLogicAnalyzer(containerDOM) {
         '#cba6f7', '#5856d6', '#d1f534', '#ff8a65'
     ];
 
-    const logicMeasureChSelect = containerDOM.querySelector('.logic-measure-ch');
-    const logicMeasureDot = containerDOM.querySelector('.logic-measure-bar .measure-dot');
-    const logicMeasureEls = {
-        freq: containerDOM.querySelector('.logic-measure-bar .lm-freq'),
-        period: containerDOM.querySelector('.logic-measure-bar .lm-period'),
-        duty: containerDOM.querySelector('.logic-measure-bar .lm-duty'),
-        edges: containerDOM.querySelector('.logic-measure-bar .lm-edges'),
-        samples: containerDOM.querySelector('.logic-measure-bar .lm-samples')
-    };
     const btnExportVcd = containerDOM.querySelector('.logic-export-vcd');
+    const overlay = createMeasureOverlay(canvas.parentElement);
+    let hoverPos = null;
 
-    function getMeasuredLogicChannel() {
-        const sel = logicMeasureChSelect ? logicMeasureChSelect.value : 'trig';
-        if (sel === 'trig') {
-            const trigVal = parseInt(trigSrcSelect.value, 10);
-            if (trigVal >= 0 && trigVal < DIGITAL_CHANNEL_COUNT) return trigVal;
-            return activeChannels.length > 0 ? activeChannels[0] : 0;
+    // Pulse under the given sample, plus the neighbouring pulse that completes its period
+    function measurePulse(sampleIdx, mask) {
+        const n = rawLogicData.length;
+        const level = i => (rawLogicData[i] & mask) !== 0;
+        const runStart = i => { while (i > 0 && level(i - 1) === level(i)) i--; return i; };
+        const runEnd = i => { const v = level(i); while (i < n && level(i) === v) i++; return i; };
+
+        const start = runStart(sampleIdx);
+        const end = runEnd(sampleIdx);
+        // A pulse cut off by the buffer boundary has no known width
+        if (start === 0 || end === n) return null;
+
+        const pulse = { start, end, width: end - start, period: null };
+        const next = runEnd(end);
+        if (next < n) {
+            pulse.periodStart = start;
+            pulse.periodEnd = next;
+        } else {
+            const prev = runStart(start - 1);
+            if (prev === 0) return pulse;
+            pulse.periodStart = prev;
+            pulse.periodEnd = end;
         }
-        return parseInt(sel, 10) || 0;
+        pulse.period = pulse.periodEnd - pulse.periodStart;
+        pulse.duty = (level(sampleIdx) ? pulse.width : pulse.period - pulse.width) / pulse.period;
+        return pulse;
     }
 
-    function updateLogicMeasurements() {
-        const ch = getMeasuredLogicChannel();
-        if (logicMeasureDot) logicMeasureDot.style.backgroundColor = colors[ch] || '#ff9500';
-        const hasData = !!(rawLogicData && rawLogicData.length >= 2);
-        if (btnExportVcd) btnExportVcd.disabled = !hasData;
-        if (!logicMeasureEls.freq) return;
+    function formatPulseTime(sec) {
+        const [factor, unit] = sec >= 1 ? [1, 's'] : sec >= 1e-3 ? [1e3, 'ms'] : sec >= 1e-6 ? [1e6, 'µs'] : [1e9, 'ns'];
+        return `${parseFloat((sec * factor).toFixed(3))} ${unit}`;
+    }
 
-        if (!hasData) {
-            logicMeasureEls.freq.textContent = '--';
-            logicMeasureEls.period.textContent = '--';
-            logicMeasureEls.duty.textContent = '--';
-            logicMeasureEls.edges.textContent = '--';
-            logicMeasureEls.samples.textContent = `${NUM_SAMPLES.toLocaleString()}`;
+    // Dimension arrow between two edges, like Saleae Logic 2
+    function drawMeasureArrow(x0, x1, y, label, left, right) {
+        const from = Math.max(left, x0);
+        const to = Math.min(right, x1);
+        if (to <= from) return;
+
+        ctx.save();
+        ctx.strokeStyle = ctx.fillStyle = '#a0a0ab';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(from, y);
+        ctx.lineTo(to, y);
+        ctx.stroke();
+        [[x0, 1], [x1, -1]].forEach(([x, dir]) => {
+            if (x < left || x > right) return;
+            ctx.beginPath();
+            ctx.moveTo(x, y - 5);
+            ctx.lineTo(x, y + 5);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x + dir * 7, y - 3.5);
+            ctx.lineTo(x + dir * 7, y + 3.5);
+            ctx.fill();
+        });
+
+        ctx.font = 'bold 11px sans-serif';
+        const width = ctx.measureText(label).width + 10;
+        const center = Math.max(left + width / 2, Math.min(right - width / 2, (from + to) / 2));
+        ctx.fillStyle = 'rgba(34, 34, 38, 0.92)';
+        ctx.fillRect(center - width / 2, y - 8, width, 16);
+        ctx.fillStyle = '#ffffff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, center, y);
+        ctx.restore();
+    }
+
+    // Arrows and statistics box for the pulse under the mouse
+    function drawMeasurements(margin, graphW, graphH, visibleSamples) {
+        const right = margin.left + graphW;
+        if (!hoverPos || !rawLogicData
+            || hoverPos.x < margin.left || hoverPos.x > right
+            || hoverPos.y < margin.top || hoverPos.y >= margin.top + graphH) {
+            overlay.hide();
             return;
         }
 
-        const n = rawLogicData.length;
-        const mask = 1 << ch;
-        let prev = (rawLogicData[0] & mask) ? 1 : 0;
-        let firstRise = -1;
-        let lastRise = -1;
-        let riseCount = 0;
-        let totalEdges = 0;
-        let highInCycles = 0;
-        let lastRiseIdx = -1;
-        let cycleSamples = 0;
+        const laneH = graphH / activeChannels.length;
+        const lane = Math.floor((hoverPos.y - margin.top) / laneH);
+        const ch = activeChannels[lane];
+        const laneTop = margin.top + lane * laneH;
+        const sampleIdx = Math.max(0, Math.min(rawLogicData.length - 1,
+            Math.floor(xOffsetSamples + ((hoverPos.x - margin.left) / graphW) * visibleSamples)));
+        const pulse = measurePulse(sampleIdx, 1 << ch);
+        const rate = displayedSampleRate;
 
-        for (let i = 1; i < n; i++) {
-            const curr = (rawLogicData[i] & mask) ? 1 : 0;
-            if (curr !== prev) {
-                totalEdges++;
-                if (prev === 0 && curr === 1) {
-                    if (firstRise === -1) firstRise = i;
-                    lastRise = i;
-                    riseCount++;
-                    lastRiseIdx = i;
-                } else if (prev === 1 && curr === 0 && lastRiseIdx !== -1) {
-                    highInCycles += (i - lastRiseIdx);
-                    cycleSamples++;
-                    lastRiseIdx = -1;
-                }
-                prev = curr;
+        if (pulse) {
+            const toX = sample => margin.left + ((sample - xOffsetSamples) / visibleSamples) * graphW;
+            drawMeasureArrow(toX(pulse.start), toX(pulse.end), laneTop + laneH * 0.1,
+                formatPulseTime(pulse.width / rate), margin.left, right);
+            if (pulse.period) {
+                drawMeasureArrow(toX(pulse.periodStart), toX(pulse.periodEnd), laneTop + laneH * 0.9,
+                    formatPulseTime(pulse.period / rate), margin.left, right);
             }
         }
 
-        let freqHz = NaN;
-        let periodSec = NaN;
-        let dutyPct = NaN;
-        if (riseCount >= 2 && displayedSampleRate > 0) {
-            const avgCycleSamples = (lastRise - firstRise) / (riseCount - 1);
-            if (avgCycleSamples > 0) {
-                freqHz = displayedSampleRate / avgCycleSamples;
-                periodSec = 1 / freqHz;
-                if (cycleSamples > 0) {
-                    const avgHighSamples = highInCycles / cycleSamples;
-                    dutyPct = Math.max(0, Math.min(100, (avgHighSamples / avgCycleSamples) * 100));
-                }
-            }
-        }
-
-        logicMeasureEls.freq.textContent = formatFrequencyHz(freqHz);
-        logicMeasureEls.period.textContent = formatPeriodSec(periodSec);
-        logicMeasureEls.duty.textContent = Number.isFinite(dutyPct) ? `${dutyPct.toFixed(1)}%` : '--';
-        logicMeasureEls.edges.textContent = `${totalEdges.toLocaleString()}`;
-        logicMeasureEls.samples.textContent = `${n.toLocaleString()}`;
+        overlay.show({
+            title: `D${ch + 1}`,
+            color: colors[ch],
+            rows: [
+                ['Duty', pulse?.period ? `${(pulse.duty * 100).toFixed(2)} %` : '--'],
+                ['Freq', pulse?.period ? formatFrequencyHz(rate / pulse.period) : '--'],
+                ['width⁻¹', pulse ? formatFrequencyHz(rate / pulse.width) : '--']
+            ],
+            mouseX: hoverPos.x,
+            centerY: laneTop + laneH / 2,
+            minLeft: margin.left,
+            maxRight: right
+        });
     }
 
     function syncTriggerEdgeControl() {
         trigEdgeBtn.disabled = trigSrcSelect.value === '-1';
     }
     syncTriggerEdgeControl();
-    updateLogicMeasurements();
-
-    if (logicMeasureChSelect) {
-        logicMeasureChSelect.addEventListener('change', updateLogicMeasurements);
-    }
 
     if (btnExportVcd) {
         btnExportVcd.addEventListener('click', () => {
@@ -3065,7 +3077,6 @@ function initLogicAnalyzer(containerDOM) {
 
     trigSrcSelect.addEventListener('change', () => {
         syncTriggerEdgeControl();
-        updateLogicMeasurements();
         sendLogicConfig(btnRunStop.classList.contains('running') ? 1 : 0);
     });
 
@@ -3106,7 +3117,6 @@ function initLogicAnalyzer(containerDOM) {
         
         rawLogicData = decompressed;
         decodeCapture();
-        updateLogicMeasurements();
         btnRunStop.classList.replace('running', 'stopped');
         btnRunStop.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" style="vertical-align: middle; margin-right: 4px;"><path fill="currentColor" d="M8 5v14l11-7z"/></svg> Run';
 
@@ -3121,7 +3131,6 @@ function initLogicAnalyzer(containerDOM) {
         btn.addEventListener('click', (e) => {
             e.target.classList.toggle('active');
             updateActiveChannels();
-            updateLogicMeasurements();
             forceRedraw();
         });
     });
@@ -3209,8 +3218,15 @@ function initLogicAnalyzer(containerDOM) {
 
     canvas.addEventListener('mousedown', (e) => {
         isDragging = true;
+        hoverPos = null;
         lastMouseX = e.clientX;
         canvas.style.cursor = 'grabbing';
+        requestLogicRedraw();
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+        hoverPos = null;
+        requestLogicRedraw();
     });
 
     window.addEventListener('mouseup', () => {
@@ -3239,6 +3255,10 @@ function initLogicAnalyzer(containerDOM) {
                 xOffsetSamples = NUM_SAMPLES - visibleSamples;
             }
             
+            requestLogicRedraw();
+        } else {
+            const rect = canvas.getBoundingClientRect();
+            hoverPos = { x: e.clientX - rect.left, y: e.clientY - rect.top };
             requestLogicRedraw();
         }
     });
@@ -3293,7 +3313,10 @@ function initLogicAnalyzer(containerDOM) {
         const graphW = canvas.width - margin.left - margin.right;
         const graphH = canvas.height - margin.top - margin.bottom;
         
-        if (graphW <= 0 || graphH <= 0 || activeChannels.length === 0) return;
+        if (graphW <= 0 || graphH <= 0 || activeChannels.length === 0) {
+            overlay.hide();
+            return;
+        }
 
         const rate = displayedSampleRate;
         const hwUsPerSample = 1000000 / rate;
@@ -3403,6 +3426,8 @@ function initLogicAnalyzer(containerDOM) {
 
             drawDecodedFrames(margin, graphW, graphH, visibleSamples);
         }
+
+        drawMeasurements(margin, graphW, graphH, visibleSamples);
     }
 
     // Draws the timing grid and labels with adaptive precision so zoomed ticks never duplicate
