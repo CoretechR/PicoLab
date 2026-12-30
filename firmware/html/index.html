@@ -770,17 +770,27 @@
                         <span class="pwm-text">0%</span>
                         <input type="range" min="0" max="100" value="0" class="styled-slider pwm-slider">
                     </div>
+                    <div class="pwm-curve-meta hidden"></div>
                 </div>
             </div>
 
             <div class="popup-menu settings-menu">
                 <div class="menu-item">
                     <label>Drive Strength</label>
-                    <select><option value="2">2 mA</option><option value="4">4 mA</option><option value="8">8 mA</option></select>
+                    <select class="drive-select"><option value="2">2 mA</option><option value="4">4 mA</option><option value="8">8 mA</option></select>
                 </div>
                 <div class="menu-item">
                     <label>PWM Frequency (Hz)</label>
-                    <input type="number" min="1" max="1000000" value="1000" placeholder="e.g. 1000">
+                    <input type="number" class="pwm-freq-input" min="1" max="1000000" value="1000" placeholder="e.g. 1000">
+                </div>
+                <div class="menu-item">
+                    <label>PWM Curve</label>
+                    <select class="pwm-curve-select">
+                        <option value="linear" selected>Linear</option>
+                        <option value="cie1931">CIE 1931 (LED)</option>
+                        <option value="gamma22">Gamma 2.2</option>
+                        <option value="log">Logarithmic</option>
+                    </select>
                 </div>
             </div>
         </div>

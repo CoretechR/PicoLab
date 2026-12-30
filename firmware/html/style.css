@@ -541,7 +541,7 @@ body.no-transparency .wb-body {
     position: relative; 
     background-color: #31313e; 
     width: 180px; 
-    height: 180px; 
+    height: 194px; 
     border-radius: 24px; 
     padding: 12px; 
     border: 2px solid transparent; 
@@ -694,8 +694,41 @@ body.is-dragging .card * { pointer-events: none; }
 .dynamic-area { width: 100%; }
 .dynamic-row.hidden { display: none !important; }
 
-.slider-container { display: flex; align-items: center; width: 100%; height: 34px; }
-.pwm-text { color: #9292a0; font-size: 12px; width: 36px; }
+.card .settings-menu {
+    padding: 8px 10px;
+    gap: 5px;
+    overflow-y: auto;
+}
+
+.card .settings-menu .menu-item {
+    gap: 2px;
+}
+
+.card .settings-menu .menu-item label {
+    font-size: 9.5px;
+    line-height: 1.1;
+}
+
+.card .settings-menu .menu-item select,
+.card .settings-menu .menu-item input[type="number"] {
+    height: 24px;
+    font-size: 10.5px;
+    padding: 0 6px;
+}
+
+.slider-container { display: flex; align-items: center; width: 100%; height: 23px; }
+.row-pwm:has(.pwm-curve-meta.hidden) .slider-container { height: 34px; }
+.pwm-text { color: #9292a0; font-size: 11px; min-width: 38px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pwm-curve-meta {
+    height: 11px;
+    font-size: 10px;
+    color: #a0a0ab;
+    text-align: right;
+    line-height: 11px;
+    font-family: "SFMono-Regular", Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+}
+.pwm-curve-meta.hidden { display: none; }
 
 .styled-slider { 
     flex-grow: 1; 
