@@ -1278,11 +1278,23 @@ static void config_pin_pull(int pin_index, uint8_t phys_pin, bool pull_up) {
     board_set_pin_pull(pin_index, pull_up);
 }
 
-// HTTP CGI: Apply advanced pin configurations (mode, PWM, drive strength, pull)
+static uint16_t pwm_duty_to_level(float duty) {
+    if (duty <= 0.0f) return 0;
+    if (duty >= 100.0f) return 10000;
+    uint32_t level = (uint32_t)(duty * 100.0f + 0.5f);
+    return (level > 10000u) ? 10000u : (uint16_t)level;
+}
+
+// HTTP CGI: Apply advanced pin configurations (mode, float PWM duty, freq, drive strength, pull)
 const char * cgi_config_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
     int target_pin = query_value_int(iNumParams, pcParam, pcValue, "pin", -1);
     char mode[10] = {0};
-    int pwm_duty = query_value_int(iNumParams, pcParam, pcValue, "pwm_duty", -1);
+    const char *pwm_duty_param = query_value(iNumParams, pcParam, pcValue, "pwm_duty");
+    if (!pwm_duty_param) pwm_duty_param = query_value(iNumParams, pcParam, pcValue, "duty");
+    char *duty_end = NULL;
+    float pwm_duty = pwm_duty_param ? strtof(pwm_duty_param, &duty_end) : -1.0f;
+    bool has_valid_duty = (pwm_duty_param != NULL && duty_end != pwm_duty_param && *duty_end == '\0' &&
+                           pwm_duty >= 0.0f && pwm_duty <= 100.0f);
     int drive = query_value_int(iNumParams, pcParam, pcValue, "drive", -1);
     int pwm_freq = query_value_int(iNumParams, pcParam, pcValue, "pwm_freq", -1);
 
@@ -1301,9 +1313,9 @@ const char * cgi_config_handler(int iIndex, int iNumParams, char *pcParam[], cha
         if (strlen(mode) > 0) config_pin_mode(target_pin, phys_pin, mode);
         if (pull_param) config_pin_pull(target_pin, phys_pin, pull_up);
 
-        if (pwm_duty >= 0 && pwm_duty <= 100) {
+        if (has_valid_duty) {
             uint slice_num = pwm_gpio_to_slice_num(phys_pin);
-            pwm_set_chan_level(slice_num, pwm_gpio_to_channel(phys_pin), pwm_duty * 100);
+            pwm_set_chan_level(slice_num, pwm_gpio_to_channel(phys_pin), pwm_duty_to_level(pwm_duty));
         }
         if (drive > 0) {
             set_gpio_drive_strength(phys_pin, drive);
@@ -2012,11 +2024,14 @@ static void cli_cmd_gpio(int argc, char *argv[]) {
         config_pin_mode(pin_idx, phys_pin, "pwm");
         uint slice_num = pwm_gpio_to_slice_num(phys_pin);
         if (strcmp(argv[3], "duty") == 0) {
-            int duty = atoi(argv[4]);
-            if (duty < 0) duty = 0;
-            if (duty > 100) duty = 100;
-            pwm_set_chan_level(slice_num, pwm_gpio_to_channel(phys_pin), duty * 100);
-            cli_printf("D%d PWM duty = %d%%\r\n", pin_idx+1, duty);
+            char *end = NULL;
+            float duty = strtof(argv[4], &end);
+            if (!end || end == argv[4] || *end != '\0' || !(duty >= 0.0f && duty <= 100.0f)) {
+                cli_puts_line("ERR: PWM duty must be a number between 0 and 100.");
+                return;
+            }
+            pwm_set_chan_level(slice_num, pwm_gpio_to_channel(phys_pin), pwm_duty_to_level(duty));
+            cli_printf("D%d PWM duty = %.2f%%\r\n", pin_idx+1, (double)duty);
         } else if (strcmp(argv[3], "freq") == 0) {
             unsigned int freq = 0;
             if (!parse_uint_auto(argv[4], &freq) || freq == 0) {
