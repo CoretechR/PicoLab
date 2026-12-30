@@ -49,8 +49,8 @@ const APP_WINDOW_LAYOUTS = Object.freeze({
     about: { width: '600px', height: '670px', minwidth: 600, minheight: 670, class: ['no-full', 'no-resize', 'no-max'] },
     logger: { width: '800px', height: '600px', minwidth: 600, minheight: 560, class: ['no-full'] },
     settings: { width: '400px', height: '370px', minwidth: 640, minheight: 360, class: ['no-full', 'no-resize'] },
-    scope: { width: '768px', height: '550px', minwidth: 768, minheight: 500, class: ['no-full'] },
-    logic: { width: '800px', height: '500px', minwidth: 760, minheight: 450, class: ['no-full'] },
+    scope: { width: '820px', height: '580px', minwidth: 768, minheight: 500, class: ['no-full'] },
+    logic: { width: '800px', height: '530px', minwidth: 760, minheight: 450, class: ['no-full'] },
     power: { width: '760px', height: '540px', minwidth: 680, minheight: 460, class: ['no-full'] },
     i2c: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] },
     spi: { width: '700px', height: '520px', minwidth: 640, minheight: 500, class: ['no-full'] }
@@ -1658,8 +1658,24 @@ function initLogger(containerDOM) {
     });
 }
 
+// Shared signal measurement formatters (Oscilloscope & Logic Analyzer)
+function formatFrequencyHz(hz) {
+    if (!Number.isFinite(hz) || hz <= 0) return '--';
+    if (hz >= 1e6) return `${(hz / 1e6).toFixed(hz >= 10e6 ? 2 : 3)} MHz`;
+    if (hz >= 1e3) return `${(hz / 1e3).toFixed(hz >= 100e3 ? 1 : (hz >= 10e3 ? 2 : 3))} kHz`;
+    return `${hz.toFixed(hz >= 100 ? 1 : 2)} Hz`;
+}
+
+function formatPeriodSec(sec) {
+    if (!Number.isFinite(sec) || sec <= 0) return '--';
+    if (sec >= 1) return `${sec.toFixed(3)} s`;
+    if (sec >= 1e-3) return `${(sec * 1e3).toFixed(sec >= 0.1 ? 1 : 2)} ms`;
+    if (sec >= 1e-6) return `${(sec * 1e6).toFixed(sec >= 100e-6 ? 1 : 2)} µs`;
+    return `${(sec * 1e9).toFixed(1)} ns`;
+}
+
 // Oscilloscope app - triggered capture with configurable timebase
-// Real-time waveform display with trigger level and edge selection
+// Real-time waveform display with trigger level, live measurements, and cursors
 function initScope(containerDOM) {
     // Standard oscilloscope channel color mapping
     const scopeColors = { A1: '#ffcc00', A2: '#34c759', A3: '#007aff', A4: '#ff3b30' };
@@ -1670,6 +1686,24 @@ function initScope(containerDOM) {
     const chToggles = containerDOM.querySelectorAll('.ch-toggle');
     const modeBtns = containerDOM.querySelectorAll('.mode-selector .sub-btn');
     const trigEdgeBtn = containerDOM.querySelector('.trig-edge');
+    const btnCursors = containerDOM.querySelector('.scope-cursors-btn');
+    const btnExportCsv = containerDOM.querySelector('.scope-export-csv');
+    const measureChSelect = containerDOM.querySelector('.scope-measure-ch');
+    const measureDot = containerDOM.querySelector('.scope-measure-bar .measure-dot');
+    const measureEls = {
+        freq: containerDOM.querySelector('.scope-measure-bar .m-freq'),
+        period: containerDOM.querySelector('.scope-measure-bar .m-period'),
+        duty: containerDOM.querySelector('.scope-measure-bar .m-duty'),
+        vpp: containerDOM.querySelector('.scope-measure-bar .m-vpp'),
+        vmin: containerDOM.querySelector('.scope-measure-bar .m-vmin'),
+        vmax: containerDOM.querySelector('.scope-measure-bar .m-vmax'),
+        vavg: containerDOM.querySelector('.scope-measure-bar .m-vavg'),
+        vrms: containerDOM.querySelector('.scope-measure-bar .m-vrms'),
+        cursorsWrap: containerDOM.querySelector('.scope-measure-bar .measure-cursors-readout'),
+        dt: containerDOM.querySelector('.scope-measure-bar .m-dt'),
+        invdt: containerDOM.querySelector('.scope-measure-bar .m-invdt'),
+        dv: containerDOM.querySelector('.scope-measure-bar .m-dv')
+    };
 
     let isRunning = false;
     let trigEdgeRising = true;
@@ -1680,6 +1714,224 @@ function initScope(containerDOM) {
     
     let lastFrameSamples = {};
     let lastFrameActive = [];
+
+    // Interactive vertical time/voltage cursors
+    let cursorsEnabled = false;
+    let cursorTimesMs = [-visualTimebaseMs * 2, visualTimebaseMs * 2];
+    let draggingCursor = -1;
+
+    function getMeasuredChannelIndex() {
+        const sel = measureChSelect ? measureChSelect.value : 'trig';
+        if (sel === 'trig') {
+            return parseInt(containerDOM.querySelector('.trig-src').value.replace('A', ''), 10) - 1;
+        }
+        return parseInt(sel, 10) || 0;
+    }
+
+    function updateScopeMeasurements() {
+        const chIdx = getMeasuredChannelIndex();
+        const chName = `A${chIdx + 1}`;
+        if (measureDot) measureDot.style.backgroundColor = scopeColors[chName] || '#ffcc00';
+        if (btnExportCsv) btnExportCsv.disabled = lastFrameActive.length === 0;
+
+        const samples = lastFrameSamples[chIdx];
+        if (!samples || samples.length < 2) {
+            if (measureEls.freq) {
+                measureEls.freq.textContent = '--';
+                measureEls.period.textContent = '--';
+                measureEls.duty.textContent = '--';
+                measureEls.vpp.textContent = '--';
+                measureEls.vmin.textContent = '--';
+                measureEls.vmax.textContent = '--';
+                measureEls.vavg.textContent = '--';
+                measureEls.vrms.textContent = '--';
+            }
+            updateCursorReadout();
+            return;
+        }
+
+        const n = samples.length;
+        const scaleV = ADC_REF_V / ADC_MAX;
+        let minRaw = 65535;
+        let maxRaw = 0;
+        let sumV = 0;
+        let sumV2 = 0;
+
+        for (let i = 0; i < n; i++) {
+            const raw = samples[i];
+            if (raw < minRaw) minRaw = raw;
+            if (raw > maxRaw) maxRaw = raw;
+            const v = raw * scaleV;
+            sumV += v;
+            sumV2 += v * v;
+        }
+
+        const vmin = minRaw * scaleV;
+        const vmax = maxRaw * scaleV;
+        const vpp = vmax - vmin;
+        const vavg = sumV / n;
+        const vrms = Math.sqrt(sumV2 / n);
+
+        let freqHz = NaN;
+        let periodSec = NaN;
+        let dutyPct = NaN;
+
+        // Measure frequency & duty only when AC swing is clearly above ADC noise
+        if (vpp >= 0.08) {
+            const mid = (minRaw + maxRaw) * 0.5;
+            const hyst = Math.max(12, (maxRaw - minRaw) * 0.12);
+            const hiThresh = mid + hyst;
+            const loThresh = mid - hyst;
+
+            let state = samples[0] >= mid ? 1 : 0;
+            const rising = [];
+            const falling = [];
+
+            for (let i = 1; i < n; i++) {
+                const curr = samples[i];
+                if (state === 0 && curr >= hiThresh) {
+                    // Walk back locally to find the exact midpoint crossing for sub-sample interpolation
+                    let k = i;
+                    while (k > 1 && samples[k - 1] > mid) k--;
+                    const y0 = samples[k - 1];
+                    const y1 = samples[k];
+                    const frac = (y1 !== y0) ? Math.max(0, Math.min(1, (mid - y0) / (y1 - y0))) : 0;
+                    rising.push((k - 1) + frac);
+                    state = 1;
+                } else if (state === 1 && curr <= loThresh) {
+                    let k = i;
+                    while (k > 1 && samples[k - 1] < mid) k--;
+                    const y0 = samples[k - 1];
+                    const y1 = samples[k];
+                    const frac = (y1 !== y0) ? Math.max(0, Math.min(1, (mid - y0) / (y1 - y0))) : 0;
+                    falling.push((k - 1) + frac);
+                    state = 0;
+                }
+            }
+
+            if (rising.length >= 2) {
+                const totalHardwareSec = (frameTimebaseMs * 10) / 1000;
+                const dtSec = totalHardwareSec / n;
+                const avgCycleSamples = (rising[rising.length - 1] - rising[0]) / (rising.length - 1);
+                if (avgCycleSamples > 0) {
+                    periodSec = avgCycleSamples * dtSec;
+                    freqHz = 1 / periodSec;
+                }
+
+                // Compute average duty cycle across complete cycles
+                let dutySum = 0;
+                let dutyCount = 0;
+                let fIdx = 0;
+                for (let r = 0; r < rising.length - 1; r++) {
+                    const rStart = rising[r];
+                    const rEnd = rising[r + 1];
+                    while (fIdx < falling.length && falling[fIdx] <= rStart) fIdx++;
+                    if (fIdx < falling.length && falling[fIdx] < rEnd) {
+                        dutySum += (falling[fIdx] - rStart) / (rEnd - rStart);
+                        dutyCount++;
+                    }
+                }
+                if (dutyCount > 0) {
+                    dutyPct = (dutySum / dutyCount) * 100;
+                }
+            }
+        }
+
+        if (measureEls.freq) {
+            measureEls.freq.textContent = formatFrequencyHz(freqHz);
+            measureEls.period.textContent = formatPeriodSec(periodSec);
+            measureEls.duty.textContent = Number.isFinite(dutyPct) ? `${dutyPct.toFixed(1)}%` : '--';
+            measureEls.vpp.textContent = `${vpp.toFixed(2)} V`;
+            measureEls.vmin.textContent = `${vmin.toFixed(2)} V`;
+            measureEls.vmax.textContent = `${vmax.toFixed(2)} V`;
+            measureEls.vavg.textContent = `${vavg.toFixed(2)} V`;
+            measureEls.vrms.textContent = `${vrms.toFixed(2)} V`;
+        }
+        updateCursorReadout();
+    }
+
+    function sampleVoltageAtTimeMs(chIdx, timeMs) {
+        const samples = lastFrameSamples[chIdx];
+        if (!samples || samples.length === 0) return NaN;
+        const totalHardwareMs = frameTimebaseMs * 10;
+        const captureStartMs = -(totalHardwareMs / 2);
+        const msPerSample = totalHardwareMs / samples.length;
+        const idx = Math.round((timeMs - captureStartMs) / msPerSample);
+        if (idx < 0 || idx >= samples.length) return NaN;
+        return (samples[idx] / ADC_MAX) * ADC_REF_V;
+    }
+
+    function updateCursorReadout() {
+        if (!measureEls.cursorsWrap) return;
+        measureEls.cursorsWrap.classList.toggle('hidden', !cursorsEnabled);
+        if (!cursorsEnabled) return;
+
+        const dtSec = Math.abs(cursorTimesMs[1] - cursorTimesMs[0]) / 1000;
+        measureEls.dt.textContent = formatPeriodSec(dtSec);
+        measureEls.invdt.textContent = dtSec > 0 ? formatFrequencyHz(1 / dtSec) : '--';
+
+        const chIdx = getMeasuredChannelIndex();
+        const v1 = sampleVoltageAtTimeMs(chIdx, cursorTimesMs[0]);
+        const v2 = sampleVoltageAtTimeMs(chIdx, cursorTimesMs[1]);
+        measureEls.dv.textContent = (Number.isFinite(v1) && Number.isFinite(v2))
+            ? `${(v2 - v1).toFixed(2)} V`
+            : '--';
+    }
+
+    updateScopeMeasurements();
+
+    if (measureChSelect) {
+        measureChSelect.addEventListener('change', () => {
+            updateScopeMeasurements();
+            requestRedraw();
+        });
+    }
+
+    if (btnCursors) {
+        btnCursors.addEventListener('click', () => {
+            cursorsEnabled = !cursorsEnabled;
+            btnCursors.classList.toggle('active', cursorsEnabled);
+            if (cursorsEnabled) {
+                const visMs = visualTimebaseMs * 10;
+                cursorTimesMs = [xOffsetMs + visMs * 0.25, xOffsetMs + visMs * 0.75];
+            }
+            updateCursorReadout();
+            requestRedraw();
+        });
+    }
+
+    if (btnExportCsv) {
+        btnExportCsv.addEventListener('click', () => {
+            if (lastFrameActive.length === 0) return;
+            const delimiter = getCsvDelimiter();
+            const firstSamples = lastFrameSamples[lastFrameActive[0]];
+            if (!firstSamples || firstSamples.length === 0) return;
+
+            const totalHardwareMs = frameTimebaseMs * 10;
+            const captureStartMs = -(totalHardwareMs / 2);
+            const msPerSample = totalHardwareMs / firstSamples.length;
+            const headers = ['Time(ms)', ...lastFrameActive.map(ch => `A${ch + 1}(V)`)];
+            const lines = [headers.join(delimiter)];
+
+            for (let i = 0; i < firstSamples.length; i++) {
+                const tMs = captureStartMs + i * msPerSample;
+                const row = [tMs.toFixed(6)];
+                for (const ch of lastFrameActive) {
+                    const v = (lastFrameSamples[ch][i] / ADC_MAX) * ADC_REF_V;
+                    row.push(v.toFixed(4));
+                }
+                lines.push(row.join(delimiter));
+            }
+
+            const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/csv' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `scope_${Date.now()}.csv`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+    }
 
     // Debounce config updates to avoid hammering the API
     let configTimeout = null;
@@ -1803,6 +2055,7 @@ function initScope(containerDOM) {
             lastFrameSamples = chSamples;
             lastFrameActive = activeChannels;
 
+            updateScopeMeasurements();
             forceRedraw();
 
             // Automatically stop if single-shot mode fired
@@ -1819,12 +2072,37 @@ function initScope(containerDOM) {
     let hoverPos = null;
 
     canvas.addEventListener('mousedown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const clientX = e.clientX - rect.left;
+
+        if (cursorsEnabled) {
+            const marginLeft = 50;
+            const graphW = canvas.width - 70;
+            const totalVisibleMs = visualTimebaseMs * 10;
+            if (graphW > 0 && totalVisibleMs > 0) {
+                const c0x = marginLeft + ((cursorTimesMs[0] - xOffsetMs) / totalVisibleMs) * graphW;
+                const c1x = marginLeft + ((cursorTimesMs[1] - xOffsetMs) / totalVisibleMs) * graphW;
+                const d0 = Math.abs(clientX - c0x);
+                const d1 = Math.abs(clientX - c1x);
+                if (d0 <= 10 || d1 <= 10) {
+                    draggingCursor = (d0 <= d1) ? 0 : 1;
+                    canvas.style.cursor = 'ew-resize';
+                    hoverPos = null;
+                    return;
+                }
+            }
+        }
+
         isDragging = true;
         lastMouseX = e.clientX;
         canvas.style.cursor = 'grabbing';
     });
 
     window.addEventListener('mouseup', () => {
+        if (draggingCursor !== -1) {
+            draggingCursor = -1;
+            canvas.style.cursor = 'crosshair';
+        }
         if (isDragging) {
             isDragging = false;
             canvas.style.cursor = 'crosshair';
@@ -1870,10 +2148,25 @@ function initScope(containerDOM) {
         requestRedraw();
     });
 
-    // Handle drag panning and hover tooltips
+    // Handle drag panning, cursor dragging, and hover tooltips
     canvas.addEventListener('mousemove', (e) => {
         const rect = canvas.getBoundingClientRect();
         const clientX = e.clientX - rect.left;
+
+        if (draggingCursor !== -1) {
+            const marginLeft = 50;
+            const graphW = canvas.width - 70;
+            if (graphW > 0) {
+                const totalVisibleMs = visualTimebaseMs * 10;
+                const clampedX = Math.max(marginLeft, Math.min(marginLeft + graphW, clientX));
+                const tMs = xOffsetMs + ((clampedX - marginLeft) / graphW) * totalVisibleMs;
+                const maxOffsetMs = frameTimebaseMs * 5;
+                cursorTimesMs[draggingCursor] = Math.max(-maxOffsetMs, Math.min(maxOffsetMs, tMs));
+                updateCursorReadout();
+                requestRedraw();
+            }
+            return;
+        }
 
         if (isDragging) {
             const dx = e.clientX - lastMouseX;
@@ -1895,6 +2188,17 @@ function initScope(containerDOM) {
             hoverPos = null; // Hide hover while dragging
             requestRedraw();
         } else {
+            // Highlight resize cursor when hovering over C1/C2
+            if (cursorsEnabled) {
+                const marginLeft = 50;
+                const graphW = canvas.width - 70;
+                const totalVisibleMs = visualTimebaseMs * 10;
+                const c0x = marginLeft + ((cursorTimesMs[0] - xOffsetMs) / totalVisibleMs) * graphW;
+                const c1x = marginLeft + ((cursorTimesMs[1] - xOffsetMs) / totalVisibleMs) * graphW;
+                canvas.style.cursor = (Math.abs(clientX - c0x) <= 10 || Math.abs(clientX - c1x) <= 10)
+                    ? 'ew-resize'
+                    : 'crosshair';
+            }
             // Track hover when not dragging
             hoverPos = { x: clientX };
             requestRedraw();
@@ -1944,6 +2248,62 @@ function initScope(containerDOM) {
             });
 
             ctx.restore();
+
+            // Draw interactive dual cursors C1/C2 if enabled
+            if (cursorsEnabled) {
+                const totalVisibleMs = visualTimebaseMs * 10;
+                const cursorStyles = [
+                    { color: '#0d84fa', label: 'C1' },
+                    { color: '#ff9500', label: 'C2' }
+                ];
+                const mChIdx = getMeasuredChannelIndex();
+                const mCard = containerDOM.querySelector(`.scope-ch-card[data-ch="A${mChIdx + 1}"]`);
+                const mScale = mCard ? parseFloat(mCard.querySelector('.ch-scale').value) : 1.0;
+                const mOffset = mCard ? parseFloat(mCard.querySelector('.ch-offset').value) : 0.0;
+
+                cursorTimesMs.forEach((tMs, idx) => {
+                    const cx = margin.left + ((tMs - xOffsetMs) / totalVisibleMs) * graphW;
+                    if (cx < margin.left || cx > margin.left + graphW) return;
+
+                    ctx.save();
+                    ctx.strokeStyle = cursorStyles[idx].color;
+                    ctx.lineWidth = 1.5;
+                    ctx.setLineDash([4, 4]);
+                    ctx.beginPath();
+                    ctx.moveTo(cx, margin.top);
+                    ctx.lineTo(cx, margin.top + graphH);
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+
+                    // Top tag matching the trigger/tooltip palette
+                    ctx.fillStyle = 'rgba(34, 34, 38, 0.92)';
+                    ctx.strokeStyle = cursorStyles[idx].color;
+                    ctx.lineWidth = 1;
+                    ctx.fillRect(cx - 11, margin.top - 16, 22, 14);
+                    ctx.strokeRect(cx - 11, margin.top - 16, 22, 14);
+                    ctx.fillStyle = '#ffffff';
+                    ctx.font = 'bold 10px sans-serif';
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(cursorStyles[idx].label, cx, margin.top - 9);
+
+                    // Sample intersection dot on measured channel
+                    const v = sampleVoltageAtTimeMs(mChIdx, tMs);
+                    if (Number.isFinite(v)) {
+                        const cy = (margin.top + graphH) - ((v + mOffset) / (mScale * 8)) * graphH;
+                        if (cy >= margin.top && cy <= margin.top + graphH) {
+                            ctx.beginPath();
+                            ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+                            ctx.fillStyle = cursorStyles[idx].color;
+                            ctx.fill();
+                            ctx.strokeStyle = '#ffffff';
+                            ctx.lineWidth = 1;
+                            ctx.stroke();
+                        }
+                    }
+                    ctx.restore();
+                });
+            }
 
             // Show tooltip on hover - displays time and voltage at cursor
             if (hoverPos && hoverPos.x > margin.left && hoverPos.x < canvas.width - margin.right) {
@@ -2008,9 +2368,15 @@ function initScope(containerDOM) {
                     xOffsetMs = -(visualTimebaseMs * 5);
                 }
             }
+            if (ctrl.classList.contains('trig-src')) {
+                updateScopeMeasurements();
+            }
             requestRedraw();
         }); 
-        ctrl.addEventListener('change', () => { sendScopeConfig(isRunning ? 1 : 0); });
+        ctrl.addEventListener('change', () => {
+            if (ctrl.classList.contains('trig-src')) updateScopeMeasurements();
+            sendScopeConfig(isRunning ? 1 : 0);
+        });
     });
 
     // Draws a single channel's waveform trace
@@ -2497,6 +2863,160 @@ function initLogicAnalyzer(containerDOM) {
         '#cba6f7', '#5856d6', '#d1f534', '#ff8a65'
     ];
 
+    const logicMeasureChSelect = containerDOM.querySelector('.logic-measure-ch');
+    const logicMeasureDot = containerDOM.querySelector('.logic-measure-bar .measure-dot');
+    const logicMeasureEls = {
+        freq: containerDOM.querySelector('.logic-measure-bar .lm-freq'),
+        period: containerDOM.querySelector('.logic-measure-bar .lm-period'),
+        duty: containerDOM.querySelector('.logic-measure-bar .lm-duty'),
+        edges: containerDOM.querySelector('.logic-measure-bar .lm-edges'),
+        samples: containerDOM.querySelector('.logic-measure-bar .lm-samples')
+    };
+    const btnExportVcd = containerDOM.querySelector('.logic-export-vcd');
+
+    function getMeasuredLogicChannel() {
+        const sel = logicMeasureChSelect ? logicMeasureChSelect.value : 'trig';
+        if (sel === 'trig') {
+            const trigVal = parseInt(trigSrcSelect.value, 10);
+            if (trigVal >= 0 && trigVal < DIGITAL_CHANNEL_COUNT) return trigVal;
+            return activeChannels.length > 0 ? activeChannels[0] : 0;
+        }
+        return parseInt(sel, 10) || 0;
+    }
+
+    function updateLogicMeasurements() {
+        const ch = getMeasuredLogicChannel();
+        if (logicMeasureDot) logicMeasureDot.style.backgroundColor = colors[ch] || '#ff9500';
+        const hasData = !!(rawLogicData && rawLogicData.length >= 2);
+        if (btnExportVcd) btnExportVcd.disabled = !hasData;
+        if (!logicMeasureEls.freq) return;
+
+        if (!hasData) {
+            logicMeasureEls.freq.textContent = '--';
+            logicMeasureEls.period.textContent = '--';
+            logicMeasureEls.duty.textContent = '--';
+            logicMeasureEls.edges.textContent = '--';
+            logicMeasureEls.samples.textContent = `${NUM_SAMPLES.toLocaleString()}`;
+            return;
+        }
+
+        const n = rawLogicData.length;
+        const mask = 1 << ch;
+        let prev = (rawLogicData[0] & mask) ? 1 : 0;
+        let firstRise = -1;
+        let lastRise = -1;
+        let riseCount = 0;
+        let totalEdges = 0;
+        let highInCycles = 0;
+        let lastRiseIdx = -1;
+        let cycleSamples = 0;
+
+        for (let i = 1; i < n; i++) {
+            const curr = (rawLogicData[i] & mask) ? 1 : 0;
+            if (curr !== prev) {
+                totalEdges++;
+                if (prev === 0 && curr === 1) {
+                    if (firstRise === -1) firstRise = i;
+                    lastRise = i;
+                    riseCount++;
+                    lastRiseIdx = i;
+                } else if (prev === 1 && curr === 0 && lastRiseIdx !== -1) {
+                    highInCycles += (i - lastRiseIdx);
+                    cycleSamples++;
+                    lastRiseIdx = -1;
+                }
+                prev = curr;
+            }
+        }
+
+        let freqHz = NaN;
+        let periodSec = NaN;
+        let dutyPct = NaN;
+        if (riseCount >= 2 && displayedSampleRate > 0) {
+            const avgCycleSamples = (lastRise - firstRise) / (riseCount - 1);
+            if (avgCycleSamples > 0) {
+                freqHz = displayedSampleRate / avgCycleSamples;
+                periodSec = 1 / freqHz;
+                if (cycleSamples > 0) {
+                    const avgHighSamples = highInCycles / cycleSamples;
+                    dutyPct = Math.max(0, Math.min(100, (avgHighSamples / avgCycleSamples) * 100));
+                }
+            }
+        }
+
+        logicMeasureEls.freq.textContent = formatFrequencyHz(freqHz);
+        logicMeasureEls.period.textContent = formatPeriodSec(periodSec);
+        logicMeasureEls.duty.textContent = Number.isFinite(dutyPct) ? `${dutyPct.toFixed(1)}%` : '--';
+        logicMeasureEls.edges.textContent = `${totalEdges.toLocaleString()}`;
+        logicMeasureEls.samples.textContent = `${n.toLocaleString()}`;
+    }
+
+    function syncTriggerEdgeControl() {
+        trigEdgeBtn.disabled = trigSrcSelect.value === '-1';
+    }
+    syncTriggerEdgeControl();
+    updateLogicMeasurements();
+
+    if (logicMeasureChSelect) {
+        logicMeasureChSelect.addEventListener('change', updateLogicMeasurements);
+    }
+
+    if (btnExportVcd) {
+        btnExportVcd.addEventListener('click', () => {
+            if (!rawLogicData || rawLogicData.length === 0) return;
+            const syms = ['!', '"', '#', '$', '%', '&', "'", '('];
+            const nsPerSample = 1e9 / displayedSampleRate;
+            const lines = [
+                `$date ${new Date().toISOString()} $end`,
+                '$version PicoLab Logic Analyzer $end',
+                '$timescale 1ns $end',
+                '$scope module picolab $end'
+            ];
+            for (let ch = 0; ch < DIGITAL_CHANNEL_COUNT; ch++) {
+                lines.push(`$var wire 1 ${syms[ch]} D${ch + 1} $end`);
+            }
+            lines.push('$upscope $end', '$enddefinitions $end', '#0', '$dumpvars');
+
+            let prevByte = rawLogicData[0];
+            for (let ch = 0; ch < DIGITAL_CHANNEL_COUNT; ch++) {
+                lines.push(`${(prevByte >> ch) & 1}${syms[ch]}`);
+            }
+            lines.push('$end');
+
+            for (let i = 1; i < rawLogicData.length; i++) {
+                const cur = rawLogicData[i];
+                const diff = cur ^ prevByte;
+                if (diff === 0) continue;
+                lines.push(`#${Math.round(i * nsPerSample)}`);
+                for (let ch = 0; ch < DIGITAL_CHANNEL_COUNT; ch++) {
+                    if (diff & (1 << ch)) {
+                        lines.push(`${(cur >> ch) & 1}${syms[ch]}`);
+                    }
+                }
+                prevByte = cur;
+            }
+
+            const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `logic_${Math.round(displayedSampleRate / 1000)}kSps_${Date.now()}.vcd`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+    }
+
+    let logicRedrawPending = false;
+    function requestLogicRedraw() {
+        if (!logicRedrawPending) {
+            logicRedrawPending = true;
+            requestAnimationFrame(() => {
+                forceRedraw();
+                logicRedrawPending = false;
+            });
+        }
+    }
+
     let configTimeout = null;
     let configQueue = Promise.resolve();
     let logicGeneration = 0;
@@ -2544,6 +3064,8 @@ function initLogicAnalyzer(containerDOM) {
     });
 
     trigSrcSelect.addEventListener('change', () => {
+        syncTriggerEdgeControl();
+        updateLogicMeasurements();
         sendLogicConfig(btnRunStop.classList.contains('running') ? 1 : 0);
     });
 
@@ -2584,6 +3106,7 @@ function initLogicAnalyzer(containerDOM) {
         
         rawLogicData = decompressed;
         decodeCapture();
+        updateLogicMeasurements();
         btnRunStop.classList.replace('running', 'stopped');
         btnRunStop.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" style="vertical-align: middle; margin-right: 4px;"><path fill="currentColor" d="M8 5v14l11-7z"/></svg> Run';
 
@@ -2598,6 +3121,7 @@ function initLogicAnalyzer(containerDOM) {
         btn.addEventListener('click', (e) => {
             e.target.classList.toggle('active');
             updateActiveChannels();
+            updateLogicMeasurements();
             forceRedraw();
         });
     });
@@ -2673,7 +3197,14 @@ function initLogicAnalyzer(containerDOM) {
             xOffsetSamples = NUM_SAMPLES - newVisibleSamples;
         }
 
-        forceRedraw();
+        requestLogicRedraw();
+    });
+
+    // Double-click to reset logic analyzer zoom/pan to full capture
+    canvas.addEventListener('dblclick', () => {
+        visualTimebaseUs = getFullScaleTimebaseUs(displayedSampleRate);
+        xOffsetSamples = 0;
+        requestLogicRedraw();
     });
 
     canvas.addEventListener('mousedown', (e) => {
@@ -2708,7 +3239,7 @@ function initLogicAnalyzer(containerDOM) {
                 xOffsetSamples = NUM_SAMPLES - visibleSamples;
             }
             
-            forceRedraw();
+            requestLogicRedraw();
         }
     });
 
@@ -2779,36 +3310,79 @@ function initLogicAnalyzer(containerDOM) {
             ctx.rect(margin.left, margin.top, graphW, graphH);
             ctx.clip();
 
-            // Render each active digital lane
+            // Render each active digital lane (decimated by pixel column when zoomed out for 60 FPS)
+            const samplesPerPixel = visibleSamples / graphW;
             activeChannels.forEach((chIndex, laneIndex) => {
                 const gap = laneH * 0.2; 
                 const baseY = margin.top + (laneIndex + 1) * laneH - gap; 
                 const highY = margin.top + laneIndex * laneH + gap;       
+                const bitMask = 1 << chIndex;
                 
                 ctx.beginPath();
                 ctx.strokeStyle = colors[chIndex];
                 ctx.lineWidth = 1.5;
-                
-                // Calculate which slice of the 80,000 array is currently on screen
-                const startSample = Math.max(0, Math.floor(xOffsetSamples));
-                const endSample = Math.min(rawLogicData.length, Math.ceil(xOffsetSamples + visibleSamples));
 
-                for (let i = startSample; i < endSample; i++) {
-                    const byteVal = rawLogicData[i];
-                    const val = (byteVal >> chIndex) & 1;
+                if (samplesPerPixel > 2) {
+                    const pixelCols = Math.ceil(graphW);
+                    let prevLastVal = -1;
+                    for (let px = 0; px < pixelCols; px++) {
+                        const s0 = Math.max(0, Math.floor(xOffsetSamples + px * samplesPerPixel));
+                        const s1 = Math.min(rawLogicData.length, Math.ceil(xOffsetSamples + (px + 1) * samplesPerPixel));
+                        if (s0 >= s1) continue;
 
-                    const x = margin.left + ((i - xOffsetSamples) / visibleSamples) * graphW;
-                    const y = val === 1 ? highY : baseY;
-
-                    if (i === startSample) {
-                        ctx.moveTo(x, y);
-                    } else {
-                        const prevVal = (rawLogicData[i - 1] >> chIndex) & 1;
-                        if (val !== prevVal) {
-                            // Draw a sharp vertical edge when state changes
-                            ctx.lineTo(x, prevVal === 1 ? highY : baseY);
+                        let hasLow = false;
+                        let hasHigh = false;
+                        for (let s = s0; s < s1; s++) {
+                            if (rawLogicData[s] & bitMask) hasHigh = true;
+                            else hasLow = true;
+                            if (hasLow && hasHigh) break;
                         }
-                        ctx.lineTo(x, y);
+
+                        const x = margin.left + px;
+                        const firstVal = (rawLogicData[s0] & bitMask) ? 1 : 0;
+                        const lastVal = (rawLogicData[s1 - 1] & bitMask) ? 1 : 0;
+
+                        if (hasLow && hasHigh) {
+                            if (prevLastVal !== -1) {
+                                ctx.lineTo(x, prevLastVal === 1 ? highY : baseY);
+                            } else {
+                                ctx.moveTo(x, firstVal === 1 ? highY : baseY);
+                            }
+                            ctx.lineTo(x, baseY);
+                            ctx.lineTo(x, highY);
+                            ctx.moveTo(x, lastVal === 1 ? highY : baseY);
+                        } else {
+                            const y = hasHigh ? highY : baseY;
+                            if (prevLastVal === -1) {
+                                ctx.moveTo(x, y);
+                            } else {
+                                if (prevLastVal !== (hasHigh ? 1 : 0)) {
+                                    ctx.lineTo(x, prevLastVal === 1 ? highY : baseY);
+                                }
+                                ctx.lineTo(x, y);
+                            }
+                        }
+                        prevLastVal = lastVal;
+                    }
+                } else {
+                    // Sample-exact square wave rendering when zoomed in
+                    const startSample = Math.max(0, Math.floor(xOffsetSamples));
+                    const endSample = Math.min(rawLogicData.length, Math.ceil(xOffsetSamples + visibleSamples));
+
+                    for (let i = startSample; i < endSample; i++) {
+                        const val = (rawLogicData[i] & bitMask) ? 1 : 0;
+                        const x = margin.left + ((i - xOffsetSamples) / visibleSamples) * graphW;
+                        const y = val === 1 ? highY : baseY;
+
+                        if (i === startSample) {
+                            ctx.moveTo(x, y);
+                        } else {
+                            const prevVal = (rawLogicData[i - 1] & bitMask) ? 1 : 0;
+                            if (val !== prevVal) {
+                                ctx.lineTo(x, prevVal === 1 ? highY : baseY);
+                            }
+                            ctx.lineTo(x, y);
+                        }
                     }
                 }
                 ctx.stroke();
@@ -2831,7 +3405,7 @@ function initLogicAnalyzer(containerDOM) {
         }
     }
 
-    // Draws the timing grid and labels
+    // Draws the timing grid and labels with adaptive precision so zoomed ticks never duplicate
     function drawGraticule(margin, graphW, graphH, visualTbUs, hwTbUs, hwUsPerSample, visibleSamples) {
         const hDivs = 10;
         const dx = graphW / hDivs;
@@ -2852,6 +3426,10 @@ function initLogicAnalyzer(containerDOM) {
         ctx.textAlign = "center"; 
         ctx.textBaseline = "top";
         
+        // Choose decimal precision based on the grid division step size
+        const msDecimals = visualTbUs < 1 ? 4 : (visualTbUs < 10 ? 3 : 2);
+        const usDecimals = visualTbUs < 1 ? 2 : (visualTbUs < 10 ? 1 : 0);
+
         // X-axis labels (time relative to trigger)
         for (let i = 0; i <= hDivs; i++) {
             let x = margin.left + Math.round(i * dx);
@@ -2859,9 +3437,9 @@ function initLogicAnalyzer(containerDOM) {
             // Calculate absolute time based on hardware sample offset + visual zoom
             let timeValUs = (xOffsetSamples * hwUsPerSample) + (i * visualTbUs); 
             
-            let label = timeValUs === 0 ? '0' : 
-                        timeValUs >= 1000 ? `+${(timeValUs / 1000).toFixed(2)} ms` : 
-                        `+${Math.round(timeValUs)} µs`;
+            let label = Math.abs(timeValUs) < 1e-6 ? '0' : 
+                        timeValUs >= 1000 ? `+${(timeValUs / 1000).toFixed(msDecimals)} ms` : 
+                        `+${timeValUs.toFixed(usDecimals)} µs`;
                         
             ctx.fillText(label, x, margin.top + graphH + 6);
         }

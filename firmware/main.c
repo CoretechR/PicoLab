@@ -764,9 +764,8 @@ void arm_logic_analyzer_hardware(uint base_pin, float freq_hz) {
     );
 }
 
-// Core 1 logic analyzer routine. Waits for edge trigger condition before capturing sample buffer.
+// Core 1 logic analyzer routine. Waits for edge trigger condition (or captures immediately when trig_pin == -1).
 void logic_task(void) {
-    uint trig_pin = MANAGED_PINS[logic_trig_pin];
     static bool logic_armed = false;
 
     if (logic_rearm_requested) {
@@ -800,20 +799,31 @@ void logic_task(void) {
     }
 
     if (!logic_triggered) {
-        bool current_state = safe_gpio_get(trig_pin);
-
-        // Require the signal to be in the opposite state before arming the edge wait.
-        bool pre_state_met = (logic_trig_rising && !current_state) ||
-                             (!logic_trig_rising && current_state);
-
-        if (pre_state_met) {
+        int trig_idx = logic_trig_pin;
+        if (trig_idx < 0 || !is_valid_pin_index(trig_idx)) {
+            // Immediate capture without waiting for an edge
             pio_sm_set_enabled(pio1, logic_sm, false);
             pio_sm_clear_fifos(pio1, logic_sm);
             pio_sm_restart(pio1, logic_sm);
-
-            pio_sm_exec(pio1, logic_sm, pio_encode_wait_gpio(logic_trig_rising, trig_pin));
             pio_sm_set_enabled(pio1, logic_sm, true);
             logic_triggered = true;
+        } else {
+            uint trig_pin = MANAGED_PINS[trig_idx];
+            bool current_state = safe_gpio_get(trig_pin);
+
+            // Require the signal to be in the opposite state before arming the edge wait.
+            bool pre_state_met = (logic_trig_rising && !current_state) ||
+                                 (!logic_trig_rising && current_state);
+
+            if (pre_state_met) {
+                pio_sm_set_enabled(pio1, logic_sm, false);
+                pio_sm_clear_fifos(pio1, logic_sm);
+                pio_sm_restart(pio1, logic_sm);
+
+                pio_sm_exec(pio1, logic_sm, pio_encode_wait_gpio(logic_trig_rising, trig_pin));
+                pio_sm_set_enabled(pio1, logic_sm, true);
+                logic_triggered = true;
+            }
         }
     } 
     else {
@@ -908,9 +918,9 @@ void scope_task(void) {
         pre_trigger -= (pre_trigger % scope_active_count); 
         if (pre_trigger == 0) pre_trigger = scope_active_count;
 
-        // Apply hysteresis to trigger thresholds to reject baseline noise
+        // Apply tighter hysteresis (~19 mV on RP2040 / ~65 mV on PicoLab) so smaller signals trigger reliably
         uint16_t thresh = (uint16_t)((scope_trig_level_v / PICOLAB_ADC_FULL_SCALE_V) * 4095.0f);
-        uint16_t hysteresis = 100; 
+        uint16_t hysteresis = 24; 
         uint16_t thresh_high = (thresh + hysteresis < 4095) ? thresh + hysteresis : 4095;
         uint16_t thresh_low  = (thresh > hysteresis) ? thresh - hysteresis : 0;
 
@@ -1408,10 +1418,12 @@ const char * cgi_scope_handler(int iIndex, int iNumParams, char *pcParam[], char
 
 // HTTP CGI: Update logic analyzer settings
 const char * cgi_logic_handler(int iIndex, int iNumParams, char *pcParam[], char *pcValue[]) {
-    logic_trig_pin = query_value_int(iNumParams, pcParam, pcValue, "trig_pin", logic_trig_pin);
-    if (!is_valid_pin_index(logic_trig_pin)) logic_trig_pin = 0;
+    int parsed_trig = query_value_int(iNumParams, pcParam, pcValue, "trig_pin", logic_trig_pin);
+    if (parsed_trig != -1 && !is_valid_pin_index(parsed_trig)) parsed_trig = 0;
+    logic_trig_pin = parsed_trig;
     logic_trig_rising = query_value_int(iNumParams, pcParam, pcValue, "trig_edge", logic_trig_rising);
-    logic_sample_rate_hz = query_value_float(iNumParams, pcParam, pcValue, "rate", logic_sample_rate_hz);
+    float parsed_rate = query_value_float(iNumParams, pcParam, pcValue, "rate", logic_sample_rate_hz);
+    if (parsed_rate > 0.0f) logic_sample_rate_hz = parsed_rate;
     logic_generation = (uint32_t)query_value_int(iNumParams, pcParam, pcValue, "gen", (int)logic_generation);
 
     const char *run_val = query_value(iNumParams, pcParam, pcValue, "run");
